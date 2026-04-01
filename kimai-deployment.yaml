@@ -1,0 +1,205 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kimai-deployment
+  namespace: prod
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: kimai
+  template:
+    metadata:
+      labels:
+        app: kimai
+    spec:
+
+      # ── Init Containers ──
+      initContainers:
+
+      # Init Container 1: Wait for MySQL to accept connections on port 3306.
+      - name: wait-for-mysql
+        image: busybox:1.37
+        command:
+          - sh
+          - -c
+          - |
+            echo "Waiting for MySQL at mysql-kimai-service:3306..."
+            until nc -z mysql-kimai-service 3306; do
+              echo "MySQL not ready yet, retrying in 5s..."
+              sleep 5
+            done
+            echo "MySQL is accepting connections!"
+        resources:
+          requests:
+            memory: "16Mi"
+            cpu: "10m"
+          limits:
+            memory: "32Mi"
+            cpu: "50m"
+
+      # Init Container 2: Copy Kimai static files to shared volume for Nginx.
+      - name: copy-public-files
+        image: kimai/kimai2:fpm-2.46.0
+        command: ["sh", "-c", "cp -r /opt/kimai/public/* /shared-public/"]
+        volumeMounts:
+        - name: public-files
+          mountPath: /shared-public
+
+      # Init Container 3: Create a per-pod log directory on the shared PVC.
+      # Uses the Downward API pod name so each replica writes to its own folder,
+      # preventing log interleaving between replicas.
+      # Result: /var/log/kimai/kimai-deployment-xxxxx-yyyyy/
+      - name: init-log-dir
+        image: busybox:1.37
+        command:
+          - sh
+          - -c
+          - |
+            mkdir -p /shared-logs/${POD_NAME}
+            # Kimai FPM runs as www-data (UID 82 in Alpine)
+            chown -R 82:82 /shared-logs/${POD_NAME}
+            echo "Log directory /shared-logs/${POD_NAME} ready"
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        volumeMounts:
+        - name: kimai-logs
+          mountPath: /shared-logs
+        resources:
+          requests:
+            memory: "16Mi"
+            cpu: "10m"
+          limits:
+            memory: "32Mi"
+            cpu: "50m"
+
+      # ── Containers ──
+      containers:
+
+      # Container 1: Kimai FPM
+      - name: kimai
+        image: kimai/kimai2:fpm-2.46.0
+        ports:
+        - containerPort: 9000
+          name: fpm
+        env:
+          - name: DATABASE_URL
+            valueFrom:
+              secretKeyRef:
+                name: secret-kimai
+                key: DATABASE_URL
+          - name: ADMINPASS
+            valueFrom:
+              secretKeyRef:
+                name: secret-kimai
+                key: KIMAI_ADMIN_PASSWORD
+          - name: APP_SECRET
+            valueFrom:
+              secretKeyRef:
+                name: secret-kimai
+                key: APP_SECRET
+          - name: ADMINMAIL
+            valueFrom:
+              configMapKeyRef:
+                name: configmap-kimai
+                key: KIMAI_ADMIN_EMAIL
+          - name: TRUSTED_PROXIES
+            valueFrom:
+              configMapKeyRef:
+                name: configmap-kimai
+                key: TRUSTED_PROXIES
+          # Downward API - injects the pod name so we can use it in the
+          # log symlink below
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "1000m"
+        startupProbe:
+          tcpSocket:
+            port: 9000
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 30
+        readinessProbe:
+          tcpSocket:
+            port: 9000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+        livenessProbe:
+          tcpSocket:
+            port: 9000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        volumeMounts:
+        - name: public-files
+          mountPath: /opt/kimai/public-shared
+        # Mount the per-pod subdirectory directly as Kimai's log directory.
+        # subPathExpr uses the POD_NAME env var so each replica gets its own folder.
+        # Symfony/Kimai writes logs to /opt/kimai/var/log/ - this persists them to NFS.
+        - name: kimai-logs
+          mountPath: /opt/kimai/var/log
+          subPathExpr: $(POD_NAME)
+
+      # Container 2: Nginx sidecar
+      - name: nginx
+        image: nginx:1.29-alpine
+        ports:
+        - containerPort: 80
+          name: http
+        volumeMounts:
+        - name: public-files
+          mountPath: /var/www/public
+          readOnly: true
+        - name: nginx-conf
+          mountPath: /etc/nginx/conf.d
+          readOnly: true
+        # Persist Nginx access/error logs to a per-pod subdirectory too.
+        # Nginx logs go to /var/log/nginx/ by default.
+        - name: nginx-logs
+          mountPath: /var/log/nginx
+          subPathExpr: $(POD_NAME)
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "250m"
+
+      # ── Volumes ──
+      volumes:
+      - name: public-files
+        emptyDir: {}
+      - name: nginx-conf
+        configMap:
+          name: configmap-nginx-kimai
+      # Persistent volume for Kimai Symfony logs (/opt/kimai/var/log)
+      # Survives pod restarts and deletions
+      - name: kimai-logs
+        persistentVolumeClaim:
+          claimName: kimai-logs-pvc
+      # Persistent volume for Nginx access/error logs
+      - name: nginx-logs
+        persistentVolumeClaim:
+          claimName: nginx-logs-pvc
+

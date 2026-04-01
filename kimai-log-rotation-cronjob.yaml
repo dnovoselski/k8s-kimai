@@ -1,0 +1,132 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kimai-log-rotation
+  namespace: prod
+spec:
+  # Run every day at 2:00 AM
+  schedule: "0 2 * * *"
+  # If the previous job is still running, skip this execution
+  concurrencyPolicy: Forbid
+  # Keep last 3 successful and 1 failed job for debugging
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      # If the job hangs, kill it after 10 minutes
+      activeDeadlineSeconds: 600
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+
+          # ── Kimai Symfony logs rotation ──
+          - name: rotate-kimai-logs
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                echo "=== Kimai log rotation started at $(date) ==="
+
+                LOG_DIR="/logs/kimai"
+                MAX_AGE_DAYS=30
+
+                # Step 1: Delete compressed archives older than 30 days
+                echo "Deleting archives older than ${MAX_AGE_DAYS} days..."
+                find ${LOG_DIR} -name "*.tar.gz" -mtime +${MAX_AGE_DAYS} -print -delete
+
+                # Step 2: Delete raw log files older than 30 days (safety net)
+                echo "Deleting raw logs older than ${MAX_AGE_DAYS} days..."
+                find ${LOG_DIR} -name "*.log" -mtime +${MAX_AGE_DAYS} -print -delete
+
+                # Step 3: Compress log files older than 1 day that haven't
+                # been compressed yet. Each file gets its own dated archive.
+                echo "Compressing logs older than 1 day..."
+                find ${LOG_DIR} -name "*.log" -mtime +1 -print | while read FILE; do
+                  # Create archive name: original.log → original-2026-03-19.tar.gz
+                  DIR=$(dirname "${FILE}")
+                  BASE=$(basename "${FILE}" .log)
+                  DATE=$(date -r "${FILE}" +%Y-%m-%d)
+                  ARCHIVE="${DIR}/${BASE}-${DATE}.tar.gz"
+
+                  echo "Compressing: ${FILE} → ${ARCHIVE}"
+                  tar -czf "${ARCHIVE}" -C "${DIR}" "$(basename ${FILE})"
+
+                  # Only delete original if compression succeeded
+                  if [ $? -eq 0 ]; then
+                    rm -f "${FILE}"
+                    echo "Removed original: ${FILE}"
+                  else
+                    echo "ERROR: Compression failed for ${FILE}, keeping original"
+                  fi
+                done
+
+                # Step 4: Show what's left
+                echo ""
+                echo "=== Current log storage usage ==="
+                du -sh ${LOG_DIR}/*/
+                echo ""
+                echo "=== Rotation completed at $(date) ==="
+            volumeMounts:
+            - name: kimai-logs
+              mountPath: /logs/kimai
+
+          # ── Nginx logs rotation ──
+          - name: rotate-nginx-logs
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                echo "=== Nginx log rotation started at $(date) ==="
+
+                LOG_DIR="/logs/nginx"
+                MAX_AGE_DAYS=30
+
+                # Step 1: Delete compressed archives older than 30 days
+                echo "Deleting archives older than ${MAX_AGE_DAYS} days..."
+                find ${LOG_DIR} -name "*.tar.gz" -mtime +${MAX_AGE_DAYS} -print -delete
+
+                # Step 2: Delete raw log files older than 30 days
+                echo "Deleting raw logs older than ${MAX_AGE_DAYS} days..."
+                find ${LOG_DIR} -name "*.log" -mtime +${MAX_AGE_DAYS} -print -delete
+
+                # Step 3: Compress log files older than 1 day
+                echo "Compressing logs older than 1 day..."
+                find ${LOG_DIR} -name "*.log" -mtime +1 -print | while read FILE; do
+                  DIR=$(dirname "${FILE}")
+                  BASE=$(basename "${FILE}" .log)
+                  DATE=$(date -r "${FILE}" +%Y-%m-%d)
+                  ARCHIVE="${DIR}/${BASE}-${DATE}.tar.gz"
+
+                  echo "Compressing: ${FILE} → ${ARCHIVE}"
+                  tar -czf "${ARCHIVE}" -C "${DIR}" "$(basename ${FILE})"
+
+                  if [ $? -eq 0 ]; then
+                    rm -f "${FILE}"
+                    echo "Removed original: ${FILE}"
+                  else
+                    echo "ERROR: Compression failed for ${FILE}, keeping original"
+                  fi
+                done
+
+                # Step 4: Show usage
+                echo ""
+                echo "=== Current log storage usage ==="
+                du -sh ${LOG_DIR}/*/
+                echo ""
+                echo "=== Rotation completed at $(date) ==="
+            volumeMounts:
+            - name: nginx-logs
+              mountPath: /logs/nginx
+
+          # ── Mount the same PVCs used by the Kimai deployment ──
+          volumes:
+          - name: kimai-logs
+            persistentVolumeClaim:
+              claimName: kimai-logs-pvc
+          - name: nginx-logs
+            persistentVolumeClaim:
+              claimName: nginx-logs-pvc
+

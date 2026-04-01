@@ -1,0 +1,31 @@
+# PVC for Kimai Symfony application logs
+# Stores logs from /opt/kimai/var/log/ for all replicas
+# Each pod writes to its own subdirectory via subPathExpr
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kimai-logs-pvc
+  namespace: prod
+spec:
+  accessModes:
+    - ReadWriteMany          # Multiple pods need to write simultaneously
+  storageClassName: nfs-dynamic
+  resources:
+    requests:
+      storage: 1Gi
+---
+# PVC for Nginx access and error logs
+# Each pod writes to its own subdirectory via subPathExpr
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nginx-logs-pvc
+  namespace: prod
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: nfs-dynamic
+  resources:
+    requests:
+      storage: 1Gi
+

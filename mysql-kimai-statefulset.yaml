@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql-kimai-service
+  namespace: prod
+  labels:
+    db: mysqlkimai
+spec:
+  clusterIP: None
+  ports:
+  - port: 3306
+    name: mysql-kimai
+  selector:
+    db: mysqlkimai
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql-kimai-statefulset
+  namespace: prod
+spec:
+  selector:
+    matchLabels:
+      db: mysqlkimai # has to match .spec.template.metadata.labels
+  serviceName: "mysql-kimai-service"
+  replicas: 1
+  minReadySeconds: 0 # the Pod will be considered available as soon as it is ready
+  template:
+    metadata:
+      labels:
+        db: mysqlkimai # has to match .spec.selector.matchLabels
+    spec:
+      terminationGracePeriodSeconds: 10 ## check https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/
+      containers:
+      - name: mysql
+        image: mysql:8.4.8
+        env:
+          - name: MYSQL_DATABASE
+            valueFrom:
+              secretKeyRef:
+                name: secret-mysql-kimai
+                key: MYSQL_DATABASE
+          - name: MYSQL_USER
+            valueFrom:
+              secretKeyRef:
+                name: secret-mysql-kimai
+                key: MYSQL_USER
+          - name: MYSQL_ROOT_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: secret-mysql-kimai
+                key: MYSQL_ROOT_PASSWORD
+          - name: MYSQL_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: secret-mysql-kimai
+                key: MYSQL_PASSWORD          
+        ports:
+        - containerPort: 3306
+          name: mysql-kimai
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+        ## startupProbe runs FIRST - liveness & readiness are disabled until this succeeds
+        ## Allows up to 10s + (30 × 10s) = ~310s for MySQL to fully initialize
+        startupProbe:
+          exec:
+            command:
+              - mysqladmin
+              - ping
+              - -h
+              - localhost
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 30
+        livenessProbe:
+          exec:
+            command:
+              - mysqladmin
+              - ping
+              - -h
+              - localhost
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          exec:
+            command:
+              - mysqladmin
+              - ping
+              - -h
+              - localhost
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+        volumeMounts:
+        - name: mysql-kimai-pvc
+          mountPath: /var/lib/mysql
+  volumeClaimTemplates:  ### << No need to create PVC manualy. If replicas is always 1, data is safe. If replaca is 2, it will create new pvc
+  - metadata:
+      name: mysql-kimai-pvc
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      storageClassName: "nfs-dynamic"
+      resources:
+        requests:
+          storage: 3Gi
